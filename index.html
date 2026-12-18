@@ -1968,11 +1968,18 @@ function sendBccEmails(){
   });
   return out;
 }
+/* Descrições vindas da planilha trazem quebras de linha no meio; no
+   e-mail cada item tem de ocupar UMA linha/célula, senão a lista em
+   texto puro vaza para depois da tabela formatada ao colar. */
+function oneLine(s){
+  return String(s==null?"":s).replace(/\s+/g," ").trim();
+}
 function sendItemRows(project){
   var discs=discNameMap(project);
   return selectedSendItems(project).map(function(item,i){
-    return { n:i+1, description:item.description||"", unit:item.unit||"",
-      qty:item.qty, discipline:discs[item.disciplineId]||"" };
+    return { n:i+1, description:oneLine(item.description),
+      unit:oneLine(item.unit), qty:item.qty,
+      discipline:oneLine(discs[item.disciplineId]) };
   });
 }
 function padEndStr(s,len){
@@ -1991,14 +1998,15 @@ function sendItemsPlainTable(rows){
   if(!rows.length) return "(selecione os itens na lista acima)";
   var wDisc=10;
   rows.forEach(function(r){
-    if(r.discipline.length>wDisc) wDisc=r.discipline.length; });
+    var d=oneLine(r.discipline).length;
+    if(d>wDisc) wDisc=d; });
   var head=padStartStr("Item",4)+" | "+padEndStr("Unid.",5)+" | "+
     padStartStr("Qtd.",6)+" | "+padEndStr("Disciplina",wDisc)+" | Descrição";
   var sep=head.replace(/[^|]/g,"-").replace(/\|/g,"+");
   var lines=rows.map(function(r){
-    return padStartStr(r.n,4)+" | "+padEndStr(r.unit,5)+" | "+
+    return padStartStr(r.n,4)+" | "+padEndStr(oneLine(r.unit),5)+" | "+
       padStartStr(fmtNum(r.qty),6)+" | "+
-      padEndStr(r.discipline,wDisc)+" | "+r.description;
+      padEndStr(oneLine(r.discipline),wDisc)+" | "+oneLine(r.description);
   });
   return [head,sep].concat(lines).join("\n");
 }
@@ -2017,10 +2025,10 @@ function sendItemsHtmlTable(rows){
     var bg=i%2?' style="background:#f2f6fb"':"";
     html+="<tr"+bg+">"+
       "<td "+td+' align="center">'+r.n+"</td>"+
-      "<td "+td+">"+esc(r.description)+"</td>"+
-      "<td "+td+' align="center">'+esc(r.unit)+"</td>"+
+      "<td "+td+">"+esc(oneLine(r.description))+"</td>"+
+      "<td "+td+' align="center">'+esc(oneLine(r.unit))+"</td>"+
       "<td "+td+' align="right">'+esc(fmtNum(r.qty))+"</td>"+
-      "<td "+td+">"+esc(r.discipline)+"</td></tr>";
+      "<td "+td+">"+esc(oneLine(r.discipline))+"</td></tr>";
   });
   return html+"</tbody></table>";
 }
@@ -2036,25 +2044,59 @@ function textToEmailHtml(txt){
   }).join("");
 }
 /* Corpo em HTML: troca o bloco da tabela em texto puro (se estiver no
-   texto editado) pela tabela formatada; senão, anexa a tabela ao fim. */
+   texto editado) pela tabela formatada; senão, anexa a tabela ao fim.
+   O bloco em texto sai INTEIRO: descrições com quebra de linha geram
+   linhas de continuação entre um item e outro, e parar na primeira
+   linha "estranha" deixava o resto da lista repetido abaixo da
+   tabela ao colar no Outlook. Por isso o fim do bloco é a última
+   linha de item numerada (+ continuações dela), não a primeira
+   linha que não parece item. */
 function quoteEmailHtml(project, plainBody){
   var rows=sendItemRows(project);
   var table=sendItemsHtmlTable(rows);
   var lines=String(plainBody||"").replace(/\r\n/g,"\n").split("\n");
-  var start=-1, end=-1;
-  for(var i=0;i<lines.length;i++){
+  var start=-1, i, j, m;
+  for(i=0;i<lines.length;i++){
     if(/^\s*Item\s*\|\s*Unid\.\s*\|\s*Qtd\./.test(lines[i])){ start=i; break; }
   }
-  if(start>=0){
-    end=start;
-    for(var j=start+1;j<lines.length;j++){
-      if(/^\s*-+\+-/.test(lines[j])||/^\s*\d+\s*\|/.test(lines[j])) end=j;
-      else break;
+  if(start<0){
+    /* cabeçalho apagado na edição manual: a lista começa no item 1 */
+    for(i=0;i<lines.length;i++){
+      if(/^\s*1\s*\|[^|]*\|[^|]*\|/.test(lines[i])){ start=i; break; }
     }
-    return textToEmailHtml(lines.slice(0,start).join("\n").trim())+
-      table+textToEmailHtml(lines.slice(end+1).join("\n").trim());
   }
-  return textToEmailHtml(String(plainBody||"").trim())+table;
+  if(start<0)
+    return textToEmailHtml(String(plainBody||"").trim())+table;
+  var lastData=-1, lastNum=0;
+  for(j=start;j<lines.length;j++){
+    m=lines[j].match(/^\s*(\d+)\s*\|[^|]*\|[^|]*\|/);
+    if(m){
+      var num=parseInt(m[1],10);
+      if(num>lastNum&&(!rows.length||num<=rows.length)){
+        lastNum=num; lastData=j;
+      }
+      if(rows.length&&num>=rows.length) break;
+    }
+  }
+  var end;
+  if(lastData>=0){
+    end=lastData;
+    /* continuações da descrição do último item, até a linha em branco
+       ou o bloco seguinte (empresa/assinatura) */
+    for(j=lastData+1;j<lines.length;j++){
+      var t=lines[j].trim();
+      if(!t) break;
+      if(/^(Favor considerar|RIOFLOW LABS|MEC Q |Atenciosamente,)/
+          .test(t)) break;
+      end=j;
+    }
+  } else {
+    /* só cabeçalho/separador no texto: remove o bloco contíguo */
+    end=start;
+    for(j=start+1;j<lines.length&&lines[j].trim();j++) end=j;
+  }
+  return textToEmailHtml(lines.slice(0,start).join("\n").trim())+
+    table+textToEmailHtml(lines.slice(end+1).join("\n").trim());
 }
 function copyRichEmail(project){
   var rows=sendItemRows(project);
