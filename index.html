@@ -2043,68 +2043,123 @@ function textToEmailHtml(txt){
       'color:#16202e;margin:0 0 12px">'+p.replace(/\n/g,"<br>")+"</p>";
   }).join("");
 }
-/* Corpo em HTML: troca o bloco da tabela em texto puro (se estiver no
-   texto editado) pela tabela formatada; senão, anexa a tabela ao fim.
-   O bloco em texto sai INTEIRO: descrições com quebra de linha geram
-   linhas de continuação entre um item e outro, e parar na primeira
-   linha "estranha" deixava o resto da lista repetido abaixo da
-   tabela ao colar no Outlook. Por isso o fim do bloco é a última
-   linha de item numerada (+ continuações dela), não a primeira
-   linha que não parece item. */
-function quoteEmailHtml(project, plainBody){
+/* Corpo do e-mail RECONSTRUÍDO do zero a partir dos dados — nunca
+   derivado do texto da prévia removendo a lista dele. A remoção por
+   regex falhava no caso real: corpo antigo/editado com descrições
+   multilinha (ex.: cabo com a descrição quebrada em várias linhas e
+   os itens seguintes depois) vazava a lista em texto puro para
+   baixo da tabela formatada ao colar no Outlook.
+   Estrutura montada aqui: intro (só o texto ANTES da lista, e só se
+   estiver limpo) + tabela gerada dos itens selecionados + bloco da
+   empresa/CNPJ + assinatura. O text/plain do ClipboardItem também
+   nasce do zero, com a mesma estrutura. Assim nenhuma descrição
+   aparece duas vezes, venha o corpo antigo como vier. */
+function quoteListHeading(rows){
+  return "Segue abaixo a tabela com os "+rows.length+" item(ns) para cotação "+
+    "(a mesma lista vai na planilha anexa, quando enviada):";
+}
+function substituteQuotePlaceholders(txt, project){
+  var projName=project.name+(project.code?" ("+project.code+")":"");
+  return String(txt||"").split("{{projeto}}").join(projName)
+    .split("{{nome}}").join(state.settings.buyerName||"[SEU NOME]")
+    .split("{{cargo}}").join(state.settings.buyerRole||"[SEU CARGO]")
+    .split("{{itens}}").join("");
+}
+function containsRowDescription(txt, rows){
+  var hay=oneLine(txt).toUpperCase();
+  return rows.some(function(r){
+    var needle=oneLine(r.description).toUpperCase();
+    return needle.length>=12 && hay.indexOf(needle)>=0;
+  });
+}
+function hasItemListLine(txt){
+  return String(txt||"").split("\n").some(function(line){
+    return /^\s*Item\s*\|\s*Unid\.\s*\|\s*Qtd\./.test(line) ||
+      /^\s*\d+\s*\|[^|]*\|[^|]*\|/.test(line);
+  });
+}
+/* Intro aproveitável do texto editado: apenas o que vem antes do
+   primeiro marcador da lista (frase da tabela, cabeçalho ou item 1).
+   Sem marcador, ou com CNPJ/assinatura/descrição de item no meio,
+   descarta e usa a intro do modelo — nada do corpo antigo além da
+   intro limpa entra no e-mail reconstruído. */
+function cleanQuoteIntro(editedBody, rows, project){
+  var lines=String(editedBody||"").replace(/\r\n/g,"\n").split("\n");
+  var start=-1;
+  for(var i=0;i<lines.length;i++){
+    if(/^\s*Segue abaixo a tabela com os \d+ item/.test(lines[i]) ||
+       /^\s*Item\s*\|\s*Unid\.\s*\|\s*Qtd\./.test(lines[i]) ||
+       /^\s*1\s*\|[^|]*\|[^|]*\|/.test(lines[i])){ start=i; break; }
+  }
+  if(start<0) return null;
+  var intro=lines.slice(0,start).join("\n").trim();
+  if(!intro) return null;
+  if(/CNPJ:|Atenciosamente,/.test(intro)) return null;
+  if(hasItemListLine(intro)) return null;
+  if(containsRowDescription(intro, rows)) return null;
+  intro=substituteQuotePlaceholders(
+    intro.split("{{empresa}}").join(""), project).trim();
+  return intro||null;
+}
+function canonicalQuoteIntro(project, rows){
+  var tpl=String(state.settings.quoteTemplate||"").trim()||
+    DEFAULT_QUOTE_TEMPLATE;
+  if(tpl.indexOf("{{itens}}")<0) return "";
+  var intro=substituteQuotePlaceholders(
+    tpl.split("{{itens}}")[0].split("{{empresa}}").join(""), project).trim();
+  if(!intro || /CNPJ:|Atenciosamente,/.test(intro) ||
+     hasItemListLine(intro) || containsRowDescription(intro, rows)){
+    intro=substituteQuotePlaceholders(
+      DEFAULT_QUOTE_TEMPLATE.split("{{itens}}")[0], project).trim();
+  }
+  return intro;
+}
+/* Fecho do e-mail: o que o modelo traz depois de {{itens}} (bloco da
+   empresa trocado pela empresa escolhida + assinatura). Modelo sem
+   {{itens}}: o modelo inteiro vira o fecho, como já era no texto
+   puro. Se o fecho trouxer lista/descrição embutida, volta ao
+   bloco empresa + assinatura montado dos dados. */
+function quoteEmailTail(project, rows){
+  var company=selectedQuoteCompany();
+  var tpl=String(state.settings.quoteTemplate||"").trim()||
+    DEFAULT_QUOTE_TEMPLATE;
+  var tailRaw=tpl.indexOf("{{itens}}")>=0
+    ? tpl.split("{{itens}}").slice(1).join("{{itens}}") : tpl;
+  var signature="Atenciosamente,\n"+
+    (state.settings.buyerName||"[SEU NOME]")+"\n"+
+    (state.settings.buyerRole||"[SEU CARGO]");
+  var tail=swapCompanyBlock(
+    substituteQuotePlaceholders(tailRaw, project), company).trim();
+  if(hasItemListLine(tail) || containsRowDescription(tail, rows))
+    return company.block+"\n\n"+signature;
+  if(tail.indexOf("Atenciosamente,")<0)
+    tail=(tail?tail+"\n\n":"")+signature;
+  return tail;
+}
+function buildQuoteEmail(project, editedBody){
   var rows=sendItemRows(project);
-  var table=sendItemsHtmlTable(rows);
-  var lines=String(plainBody||"").replace(/\r\n/g,"\n").split("\n");
-  var start=-1, i, j, m;
-  for(i=0;i<lines.length;i++){
-    if(/^\s*Item\s*\|\s*Unid\.\s*\|\s*Qtd\./.test(lines[i])){ start=i; break; }
-  }
-  if(start<0){
-    /* cabeçalho apagado na edição manual: a lista começa no item 1 */
-    for(i=0;i<lines.length;i++){
-      if(/^\s*1\s*\|[^|]*\|[^|]*\|/.test(lines[i])){ start=i; break; }
-    }
-  }
-  if(start<0)
-    return textToEmailHtml(String(plainBody||"").trim())+table;
-  var lastData=-1, lastNum=0;
-  for(j=start;j<lines.length;j++){
-    m=lines[j].match(/^\s*(\d+)\s*\|[^|]*\|[^|]*\|/);
-    if(m){
-      var num=parseInt(m[1],10);
-      if(num>lastNum&&(!rows.length||num<=rows.length)){
-        lastNum=num; lastData=j;
-      }
-      if(rows.length&&num>=rows.length) break;
-    }
-  }
-  var end;
-  if(lastData>=0){
-    end=lastData;
-    /* continuações da descrição do último item, até a linha em branco
-       ou o bloco seguinte (empresa/assinatura) */
-    for(j=lastData+1;j<lines.length;j++){
-      var t=lines[j].trim();
-      if(!t) break;
-      if(/^(Favor considerar|RIOFLOW LABS|MEC Q |Atenciosamente,)/
-          .test(t)) break;
-      end=j;
-    }
-  } else {
-    /* só cabeçalho/separador no texto: remove o bloco contíguo */
-    end=start;
-    for(j=start+1;j<lines.length&&lines[j].trim();j++) end=j;
-  }
-  return textToEmailHtml(lines.slice(0,start).join("\n").trim())+
-    table+textToEmailHtml(lines.slice(end+1).join("\n").trim());
+  var intro=cleanQuoteIntro(editedBody, rows, project) ||
+    canonicalQuoteIntro(project, rows);
+  var heading=quoteListHeading(rows);
+  var tail=quoteEmailTail(project, rows);
+  var plain=[intro, heading+"\n\n"+sendItemsPlainTable(rows), tail]
+    .filter(function(p){ return p&&p.trim(); }).join("\n\n");
+  var html=(intro?textToEmailHtml(intro):"")+
+    textToEmailHtml(heading)+sendItemsHtmlTable(rows)+
+    '<div style="margin-top:12px">'+textToEmailHtml(tail)+"</div>";
+  return { rows:rows, intro:intro, heading:heading, tail:tail,
+    plain:plain, html:html };
+}
+function quoteEmailHtml(project, plainBody){
+  return buildQuoteEmail(project, plainBody).html;
 }
 function copyRichEmail(project){
-  var rows=sendItemRows(project);
-  if(!rows.length){
-    toast("Selecione pelo menos um item primeiro.",true); return false; }
   var bodyEl=$("#send-body");
-  var plain=bodyEl?bodyEl.value:quoteEmailParts(project).body;
-  var html=quoteEmailHtml(project,plain);
+  var built=buildQuoteEmail(project, bodyEl?bodyEl.value:"");
+  if(!built.rows.length){
+    toast("Selecione pelo menos um item primeiro.",true); return false; }
+  var plain=built.plain;
+  var html=built.html;
   function fallback(){
     copyText(plain,"Seu navegador não copiou a tabela formatada — "+
       "copiei o texto puro com colunas alinhadas.");
@@ -2179,9 +2234,7 @@ function quoteEmailParts(project){
   var items=selectedSendItems(project);
   var rows=sendItemRows(project);
   var listTxt=rows.length
-    ?("Segue abaixo a tabela com os "+rows.length+" item(ns) para cotação "+
-      "(a mesma lista vai na planilha anexa, quando enviada):\n\n"+
-      sendItemsPlainTable(rows))
+    ?(quoteListHeading(rows)+"\n\n"+sendItemsPlainTable(rows))
     :"(selecione os itens na lista acima)";
   var projName=project.name+(project.code?" ("+project.code+")":"");
   var company=selectedQuoteCompany();
@@ -2299,8 +2352,10 @@ function viewEnviarCotacao(project){
   /* prévia */
   html+='<div class="card"><h3>3. E-mail pronto</h3>'+
     '<p class="small dim">Os itens vão como <strong>tabela</strong>: use '+
-    "<strong>Copiar corpo com tabela</strong> e cole no Outlook/Gmail (a tabela "+
-    "vai formatada), ou <strong>Baixar planilha dos itens</strong> e anexe ao "+
+    "<strong>Copiar corpo com tabela</strong> e cole no Outlook/Gmail — o "+
+    "e-mail é remontado dos itens selecionados (intro + tabela + empresa + "+
+    "assinatura), então a lista sai uma vez só, sem repetir em texto puro "+
+    "embaixo da tabela. Ou <strong>Baixar planilha dos itens</strong> e anexe ao "+
     "e-mail. Os fornecedores vão em <strong>CCO</strong> (um não vê o outro). "+
     "Selecione itens e fornecedores antes de editar o texto — mudar a seleção "+
     "regenera a prévia. O bloco final com endereço e CNPJ segue a "+
